@@ -18,7 +18,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="LangGraph Agent API", lifespan=lifespan)
+app = FastAPI(title="LangGraph ReAct Agent", lifespan=lifespan)
 
 
 # ---------- Schemas ----------
@@ -29,14 +29,15 @@ class ChatRequest(BaseModel):
 
 
 class MessageItem(BaseModel):
-    role: str  # "user" | "assistant"
+    role: str       # "user" | "assistant"
     content: str
 
 
 class ChatResponse(BaseModel):
     chat_id: str
-    intent: str
     output: str
+    steps: int
+    tool_calls: list[dict]
 
 
 class HistoryResponse(BaseModel):
@@ -51,7 +52,16 @@ def chat(req: ChatRequest):
     config = {"configurable": {"thread_id": req.chat_id}}
     try:
         result = graph.invoke(
-            {"messages": [HumanMessage(content=req.message)]},
+            {
+                "messages": [HumanMessage(content=req.message)],
+                # Reset per-turn state; messages accumulate via add_messages
+                "tool_results": [],
+                "steps": 0,
+                "done": False,
+                "current_tool": None,
+                "current_tool_input": None,
+                "output": "",
+            },
             config=config,
         )
     except Exception as e:
@@ -59,8 +69,9 @@ def chat(req: ChatRequest):
 
     return ChatResponse(
         chat_id=req.chat_id,
-        intent=result["intent"],
         output=result["output"],
+        steps=result.get("steps", 0),
+        tool_calls=result.get("tool_results", []),
     )
 
 
@@ -75,9 +86,10 @@ def get_history(chat_id: str):
     messages = [
         MessageItem(
             role="user" if m.type == "human" else "assistant",
-            content=m.content,
+            content=m.content if isinstance(m.content, str) else str(m.content),
         )
         for m in state.values["messages"]
+        if m.type in ("human", "ai")
     ]
     return HistoryResponse(chat_id=chat_id, messages=messages)
 
@@ -85,6 +97,7 @@ def get_history(chat_id: str):
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
 
 if __name__ == "__main__":
     import uvicorn

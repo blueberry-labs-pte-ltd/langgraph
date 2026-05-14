@@ -1,4 +1,6 @@
+import os
 import sqlite3
+
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -8,38 +10,28 @@ except Exception:
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.sqlite import SqliteSaver
 from agent_state import AgentState
-from routing_logic import intent_router, route_to_node
-from nodes import weather_node, homework_node, news_node, general_node
+from nodes import agent_node, tool_node, should_continue
 
-# DB_PATH = "checkpoints.db"
+DB_PATH = os.path.join(os.path.dirname(__file__), "checkpoints.db")
 
 
 def build_graph():
     builder = StateGraph(AgentState)
 
-    builder.add_node("intent_router", intent_router)
-    builder.add_node("weather", weather_node)
-    builder.add_node("homework", homework_node)
-    builder.add_node("news", news_node)
-    builder.add_node("general", general_node)
+    builder.add_node("agent", agent_node)
+    builder.add_node("tools", tool_node)
 
-    builder.set_entry_point("intent_router")
+    builder.set_entry_point("agent")
 
+    # agent → tools (nếu cần tool) hoặc END (nếu xong)
     builder.add_conditional_edges(
-        "intent_router",
-        route_to_node,
-        {
-            "weather": "weather",
-            "homework": "homework",
-            "news": "news",
-            "general": "general",
-        }
+        "agent",
+        should_continue,
+        {"continue": "tools", "end": END},
     )
 
-    builder.add_edge("weather", END)
-    builder.add_edge("homework", END)
-    builder.add_edge("news", END)
-    builder.add_edge("general", END)
+    # tools → agent (luôn quay lại agent để xử lý kết quả)
+    builder.add_edge("tools", "agent")
 
     # conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     # checkpointer = SqliteSaver(conn)
