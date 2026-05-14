@@ -1,89 +1,85 @@
-# LangGraph Intent-Routing Agent
+# LangGraph ReAct Agent
 
-A conversational AI agent built with **LangGraph** that automatically classifies user input and routes it to a specialized handler node. Backed by **Google Gemma** and monitored with **LangSmith**.
+A conversational AI agent built with **LangGraph** that uses the **ReAct** (Reason + Act) pattern to solve tasks step-by-step using tools. Backed by **Gemini 2.5 Flash** and persisted with **SQLite**.
 
 ---
 
 ## How It Works
 
-### Overview
+### ReAct Loop
 
-Every message passes through two stages — classification then handling:
+Instead of a one-shot LLM call, the agent reasons, picks a tool, observes the result, then reasons again — repeating until it has enough information to answer.
 
 ```
 User Input
     │
     ▼
-┌─────────────────┐
-│  intent_router  │  ← Gemma classifies intent (1 LLM call, temperature=0)
-└────────┬────────┘
-         │
-    ┌────┴──────────────────────────┐
-    │          │          │         │
-    ▼          ▼          ▼         ▼
-┌────────┐ ┌──────────┐ ┌──────┐ ┌─────────┐
-│weather │ │ homework │ │ news │ │ general │  ← Specialized handler (1 LLM call)
-└───┬────┘ └────┬─────┘ └──┬───┘ └────┬────┘
-    └───────────┴───────────┴──────────┘
-                       │
-                       ▼
-                    Output
-```
-
-### Stage 1 — Intent Router (`routing_logic.py`)
-
-`intent_router` sends the user's message to Gemma with a strict classification prompt. The model must return exactly one word:
-
-| Intent | Triggers when user asks about |
-|---|---|
-| `weather` | weather, temperature, rain, forecast |
-| `homework` | math problems, studying, coding exercises, essay writing |
-| `news` | current events, news, headlines |
-| `general` | anything else — default fallback |
-
-Uses `temperature=0` for deterministic, consistent classification. If the model returns an unrecognized value, it falls back to `general`.
-
-### Stage 2 — Specialized Node (`nodes.py`)
-
-Each node receives the classified input and generates a response using a role-specific system prompt:
-
-- **weather** — weather assistant; directs users to reliable sources when real-time data isn't available
-- **homework** — step-by-step tutor; explains reasoning rather than just giving answers
-- **news** — news assistant; reminds users to verify with up-to-date sources
-- **general** — general-purpose assistant; concise, helpful responses
-
-### Graph Wiring (`build.py`)
-
-```
-intent_router
+┌─────────┐
+│  agent  │ ← LLM reasons: do I need a tool or can I answer?
+└────┬────┘
      │
-     └── add_conditional_edges
-              route_to_node(state) → state["intent"]
-                   │
-          ┌────────┼────────┬──────────┐
-          ▼        ▼        ▼          ▼
-       weather  homework   news     general
-          │        │        │          │
-          └────────┴────────┴──────────┘
-                            │
-                           END
+     ├── action = "tool" ──→ ┌───────┐
+     │                       │ tools │ ← executes the chosen tool
+     │                       └───┬───┘
+     │                           │ result appended to state
+     │◄──────────────────────────┘  (loops back)
+     │
+     └── action = "done" ──→ END
 ```
 
-`route_to_node` reads `state["intent"]` set by the router and returns the node name to jump to. LangGraph handles the branching from there.
+Maximum **8 steps** per turn to prevent infinite loops. If the limit is hit, the agent summarizes what it found so far.
+
+### Tools (`tools.py`)
+
+| Tool | What it does | Example input |
+|---|---|---|
+| `calculator` | Evaluates math expressions safely (no arbitrary code) | `"2**10 + 3*4"` |
+| `python_repl` | Runs Python code in a subprocess (10s timeout) | `"import math; print(math.sqrt(144))"` |
+| `get_datetime` | Returns current local date and time | _(any)_ |
 
 ### State (`agent_state.py`)
 
 ```python
 class AgentState(TypedDict):
-    intent: Literal["weather", "homework", "news", "general"]
-    output: str
+    messages:           Annotated[list[BaseMessage], add_messages]  # full history
+    tool_results:       list[ToolResult]   # [{tool, input, result}] for this turn
+    current_tool:       Optional[str]      # tool being called right now
+    current_tool_input: Optional[str]
+    steps:              int                # how many agent iterations so far
+    output:             str                # final answer
+    done:               bool
 ```
 
-State is immutable between nodes — each node reads its input from state and writes its result to `output`.
+`messages` uses `add_messages` — every turn **appends** to history rather than overwriting it, so the agent retains full conversation context across turns.
+
+### Conversation History
+
+History is persisted in `checkpoints.db` (SQLite) via LangGraph's `SqliteSaver`. Each `chat_id` maps to an independent thread — the agent can refer back to earlier messages in the same conversation.
 
 ---
 
-## API (FastAPI — `server.py`)
+## Why Tasks Need Multiple Steps (ReAct in practice)
+
+Single-step tools aren't interesting. The agent shows its value when **step N depends on the result of step N-1**:
+
+```
+"Hôm nay ngày mấy? Từ hôm nay đến 31/12/2026 còn bao nhiêu ngày?
+Chia cho 7 xem được bao nhiêu tuần và lẻ mấy ngày?"
+```
+
+```
+Step 1 → get_datetime()           → "Wednesday, 14/05/2026 10:30:00"
+Step 2 → python_repl(date diff)   → 231
+Step 3 → calculator("231 // 7")   → 33
+Step 3 → calculator("231 % 7")    → 0
+Done   → "Còn 231 ngày = 33 tuần đúng."
+```
+
+The agent **cannot know step 2's input before step 1 runs** — that's what makes it a real loop, not a pipeline.
+
+---
+
+## API (`server.py`)
 
 | Method | Endpoint | Description |
 |---|---|---|
@@ -91,23 +87,51 @@ State is immutable between nodes — each node reads its input from state and wr
 | `GET` | `/chat/{chat_id}/history` | Get conversation history |
 | `GET` | `/health` | Health check |
 
-Each conversation is identified by `chat_id`. Different users get completely separate sessions — no shared state.
+### POST /chat
+
+**Request:**
+```json
+{ "chat_id": "user-123", "message": "tính 17^3 rồi kiểm tra có phải số nguyên tố không" }
+```
+
+**Response:**
+```json
+{
+  "chat_id": "user-123",
+  "output": "17³ = 4913. Kiểm tra: 4913 = 17 × 17 × 17, không phải số nguyên tố.",
+  "steps": 2,
+  "tool_calls": [
+    { "tool": "calculator", "input": "17**3", "result": "4913" },
+    { "tool": "python_repl", "input": "...", "result": "False" }
+  ]
+}
+```
+
+### GET /chat/{chat_id}/history
+
+```json
+{
+  "chat_id": "user-123",
+  "messages": [
+    { "role": "user",      "content": "tính 17^3 rồi kiểm tra có phải số nguyên tố không" },
+    { "role": "assistant", "content": "17³ = 4913. Không phải số nguyên tố..." }
+  ]
+}
+```
+
+### curl examples
 
 ```bash
 # Send a message
 curl -X POST http://localhost:8000/chat \
   -H "Content-Type: application/json" \
-  -d '{"chat_id": "user-123", "message": "thời tiết Hà Nội hôm nay?"}'
-
-# Response
-{
-  "chat_id": "user-123",
-  "intent": "weather",
-  "output": "..."
-}
+  -d '{"chat_id": "user-123", "message": "hôm nay ngày mấy?"}'
 
 # Get history
 curl http://localhost:8000/chat/user-123/history
+
+# Health check
+curl http://localhost:8000/health
 ```
 
 ---
@@ -116,39 +140,45 @@ curl http://localhost:8000/chat/user-123/history
 
 ```
 .
-├── agent_state.py      # AgentState TypedDict
-├── routing_logic.py    # intent_router node + route_to_node function
-├── nodes.py            # weather / homework / news / general handler nodes
-├── build.py            # StateGraph assembly and compilation
-├── server.py           # FastAPI server
-├── langgraph.json      # LangGraph CLI / Studio config
+├── agent_state.py    # AgentState TypedDict
+├── tools.py          # calculator, python_repl, get_datetime
+├── nodes.py          # agent_node, tool_node, should_continue
+├── build.py          # StateGraph with ReAct loop + SqliteSaver
+├── server.py         # FastAPI server (port 8000)
+├── generate/         # Sub-project: context-aware generation agent
+├── checkpoints.db    # SQLite — auto-created on first run
+├── example.env       # Template for .env
 ├── requirements.txt
-└── .env                # API keys — never commit this file
+└── langgraph.json    # LangGraph CLI / Studio config
 ```
 
 ---
 
 ## Setup
 
-### Environment Variables (`.env`)
+### 1. Environment variables
+
+Copy `example.env` to `.env` and fill in your keys:
 
 ```env
-# Google AI — required
 GOOGLE_API_KEY="..."
 
-# LangSmith tracing — optional, get key at smith.langchain.com
+# LangSmith tracing (optional) — get key at smith.langchain.com
 LANGCHAIN_TRACING_V2=true
 LANGCHAIN_API_KEY="..."
 LANGCHAIN_PROJECT="langgraph-agent"
-LANGCHAIN_ENDPOINT="https://api.smith.langchain.com"
 ```
 
-### Run Locally
+### 2. Install dependencies
 
 ```bash
 pip install -r requirements.txt
+```
 
-python3 server.py           # default port 8000
+### 3. Run
+
+```bash
+python3 server.py           # port 8000
 PORT=8080 python3 server.py # custom port
 ```
 
@@ -156,53 +186,47 @@ PORT=8080 python3 server.py # custom port
 
 ```bash
 langgraph dev
-# API:    http://127.0.0.1:2024
 # Studio: https://smith.langchain.com/studio/?baseUrl=http://127.0.0.1:2024
 ```
 
-Open the Studio URL to see the live graph, test inputs, and inspect each node's state in real time.
+Visualize the live graph, step through node states, and replay runs.
+
+---
+
+## Extending the Agent
+
+### Add a new tool
+
+**1. `tools.py`** — implement and register:
+```python
+def web_search(query: str) -> str:
+    # ... call a search API
+    return results
+
+TOOLS = {
+    "calculator": calculator,
+    "python_repl": python_repl,
+    "get_datetime": get_datetime,
+    "web_search": web_search,   # add here
+}
+```
+
+**2. `nodes.py`** — update `TOOLS_DESCRIPTION` so the agent knows the tool exists:
+```python
+TOOLS_DESCRIPTION = """...
+- `web_search` — tìm kiếm thông tin trên web. Input: câu query"""
+```
+
+No graph changes needed — the agent automatically decides when to use it.
 
 ---
 
 ## Monitoring with LangSmith
 
-When `LANGCHAIN_TRACING_V2=true` is set, every request is automatically traced — no code changes needed. Each trace captures:
+When `LANGCHAIN_TRACING_V2=true`, every request is traced automatically. Each trace shows:
 
-- Which intent was classified and which node handled the request
-- Latency and token usage per LLM call
-- Full input/output at each step of the graph
+- The full ReAct loop with per-step latency
+- Tool inputs and outputs at each step
+- Token usage per LLM call
 
-View traces at [smith.langchain.com](https://smith.langchain.com) under the project name set in `LANGCHAIN_PROJECT`.
-
----
-
-## Adding a New Intent
-
-Three files to touch:
-
-**1. `routing_logic.py`** — register the new intent:
-```python
-INTENTS = ["weather", "homework", "news", "general", "cooking"]  # add here
-
-SYSTEM_PROMPT = """...
-- cooking: recipes, ingredients, cooking techniques
-..."""
-```
-
-**2. `nodes.py`** — add the handler:
-```python
-def cooking_node(state: AgentState) -> AgentState:
-    response = llm.invoke([HumanMessage(content=(
-        "Role: Cooking assistant. "
-        f"Question: {state['input']}"
-    ))])
-    return {"output": response.content}
-```
-
-**3. `build.py`** — wire it into the graph:
-```python
-builder.add_node("cooking", cooking_node)
-builder.add_edge("cooking", END)
-# inside add_conditional_edges map:
-"cooking": "cooking",
-```
+View at [smith.langchain.com](https://smith.langchain.com) under `LANGCHAIN_PROJECT`.
